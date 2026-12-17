@@ -1,107 +1,42 @@
-# SDL Filter Challenge
+# SDL Filter Challenge Summary
 
-Build a **universal camera filter** for a self-driving lab. A robot (Opentrons OT-2) mixes red, yellow, blue and white
-paint in a 24-well plate, a phone camera photographs the plate, and an optimiser (CEID) chooses the next recipe from the
-colour it reads. If the light changes, or a hand passes in front of the camera, the optimiser is fooled.
+This challenge asks for a universal camera filter for a self-driving lab using an Opentrons OT-2 robot. The robot mixes red, yellow, blue, and white paint in a 24-well plate while a phone camera photographs it for a CEID optimizer. When lighting shifts, auto-exposure drifts, or an object blocks a well, the camera misreads the paint.
 
-**The problem, in our own data.** Before each production run we measure the target recipe in a few reference wells.
-During production, CEID proposed **exactly the target recipe** in all three runs below, and the camera said it was
-3.4 to 7 ΔE00 away from the target when it should have been about 0. In the same runs, wrong recipes scored better.
+## Filter Pipeline (filter_leaderboard.py)
 
-| Run | Exact target recipe made at | Camera read it as | What changed |
-|---|---|---|---|
-| Green, 28 Oct | trial 12 (well B6) | 3.6 ΔE00 from the reference | the light: the white plate plastic itself moved 4.4 ΔE00 |
-| Orange, 29 Oct | trial 14 (well C2) | 5.0 ΔE00 | the light (plastic moved 3.9) and a red channel near its limit |
-| Blue, 29 Oct | trial 24 (well B6) | 3.5 ΔE00 | not the overall light: the well was washed and reused |
+The leaderboard filter corrects exposure and color shifts in linear light, compresses lightness variations, and flags spoiled wells using a small neural network.
 
-**Your task:** a filter that corrects each photo so that the same liquid always reads the same colour (whatever the light,
-the time, or where on the plate it is), different liquids stay different, and spoiled wells are recognised.
+1. Black level correction
+The camera lifts its blacks when the scene changes, washing out colors. The function `black_level` locates the black metal clip above wells A5 and A6 and takes the median of the darkest 10% of pixels in a local box. If visible, `fix_black` maps that measured level back toward a target black of 5.0 with strength 1.5 while keeping 255 fixed.
 
-## What you write
+2. Inter-well plastic white balance (tint removed)
+The starter filter assumes the plastic between wells is neutral, but it is translucent and absorbs roughly 25% of the color from the four neighboring wells. `white_from_plastic` converts pixels to linear light, measures the median RGB of each of the 15 inter-well spots and their four neighboring wells, and solves for the true white:
 
-One Python file with one function:
+spot = ALPHA * white + BETA * mean_of_4_neighbours
 
-```python
-def correct(image, info):
-    # image: numpy uint8 array, height x width x 3, RGB (a 1280 x 720 photo of the whole plate)
-    # info:  {"wells":   {"A1": [x, y], ..., "D6": [x, y]}   centre of each well, in pixels
-    #         "radius":  {"A1": r, ...}                      radius of the circle that is read
-    #         "plastic": [226, 222, 216]}                    how the white plate plastic looks in good light
-    return image                    # the corrected photo: same shape, uint8
-    # or: return image, ["C2"]      # ... and the wells you do not trust (glare, a hand, a shadow, a pipette tip)
-```
+Here, `ALPHA = 0.645` and `BETA = 0.25`.
 
-Upload **one `.py` file**, or **a `.zip`** with `filter.py` and your own files: a trained model, tables (up to 50 MB).
-Inside `filter.py`, find your files with `os.path.join(os.path.dirname(__file__), "model.onnx")`.
+3. Outer rim white reference
+`white_from_rim` samples short strips just outside the outer wells along the plate's edge, averaging 3x3 pixel neighborhoods to reduce JPEG noise. It requires at least 6 visible strips to return an estimate.
 
-**What the leaderboard can run** (Python 3.12, Linux, CPU, exact versions in
-[requirements-leaderboard.txt](requirements-leaderboard.txt)):
+4. Combining white references and scaling
+If the rim estimate is available, it is combined with the inter-well plastic estimate using a geometric mean with `RIM_WEIGHT = 0.5`. Each channel is then scaled in linear light so the combined white matches `info["plastic"]`, and converted back to sRGB.
 
-| | |
-|---|---|
-| Image processing | `numpy`, `scipy`, `opencv-python-headless`, `pillow`, `scikit-image` |
-| Machine learning | `torch` (PyTorch, CPU) and `onnxruntime` |
-| Limits | 10 s per photo, about 8 GB of memory, no internet, no GPU |
+5. Lightness squeeze
+Because auto-exposure changes mostly shift lightness rather than hue or saturation, `squeeze_lightness` converts the corrected image to CIELAB and pulls lightness L toward `L0 = 60.0` using factor `LK = 0.42`:
 
-**Other tools:** train with anything, then **export to ONNX**: PyTorch, TensorFlow, Keras, scikit-learn and MATLAB all can.
-See [examples/onnx_model](examples/onnx_model) for a complete example (model + filter.py), and test your zip at home with
-`python evaluate.py my_filter.zip`. Other languages (MATLAB, C++, R) must be exported to ONNX or wrapped in Python.
-Ideas that are not software (a light box, a colour card, camera settings) cannot be scored here: bring them to the final
-live test.
+L2 = L0 + LK * (L - L0)
 
-This is the same function the live robot platform calls, so a good filter can go straight onto the real camera.
+It then converts back to sRGB while leaving the a and b color channels intact.
 
-## Start
+6. Spoiled well detection
+`well_features` extracts 19 relative features per well (color deviation from median, glare-like white fraction, dark and bright fractions, desaturation, center vs. edge difference, directional gradient, surround brightness relative to other wells, and relative luminance). A 2-hidden-layer neural network with pre-trained weights scores each well, and `find_bad_wells` flags any well with probability at or above `THRESHOLD = 0.3900`.
 
-```bash
-git clone https://github.com/souhilsid/SDL-Filter-Challenge
-cd SDL-Filter-Challenge
-pip install -r requirements.txt                 # or requirements-leaderboard.txt: everything the leaderboard has
-python evaluate.py starter_filter.py            # the photos as they are
-python evaluate.py starter_filter.py --hard     # like the leaderboard: new light and planted anomalies
-```
+## Interface and Scoring
 
-Or open [notebook.ipynb](notebook.ipynb) in Google Colab.
+The filter exposes `correct(image, info)` and returns `(corrected_image, bad_wells)`. Performance is scored with:
 
-## The data
+Score = Match + Stable / 2 + 20 * max(0, 0.85 - Kept) + 2 * (1 - Flags)
 
-`data/` holds 435 photos of three production runs and three 24-hour recordings, with the recipe in every well. See
-[data/README.md](data/README.md) for what is in it and what we know about it.
+Lower is better. Match and Stable use CIEDE2000, Kept requires retaining at least 85% of color differences between recipes, and Flags is the F1 score on anomalous wells. All evaluation runs on CPU within 10 seconds per photo with no hardcoded photo lists or color lookups.
 
-## How you are scored
-
-The same code for you and for the leaderboard ([scoring.py](scoring.py)). Wells are read for everybody in the same way: the
-median colour inside the well's circle, after your filter. Colour differences are CIEDE2000 (ΔE00).
-
-| | What | Camera as is | Starter filter |
-|---|---|---|---|
-| **Match** | the exact target recipe made during production against the reference wells (average of the 3 runs) | 5.2 | 3.9 |
-| **Stable** | the same liquid photographed again: up to 10 minutes later in production, up to 24 h in the recordings (95th percentile) | 4.1 | 2.7 |
-| **Kept** | how much of the difference between different recipes you keep (85 % needed) | 100 % | 106 % |
-| **Flags** | F1 of the wells you name as spoiled: a hand, glare, a shadow, text, a pipette tip (real ones, and on the leaderboard planted ones). Spoiled wells never count in Match and Stable | 0 | 0 |
-
-**Score = Match + Stable / 2 + 20 × max(0, 0.85 − Kept) + 2 × (1 − Flags)**, lower is better.
-On the plain photos the camera as is scores 9.2 and the starter 7.2; on the leaderboard 14.4 and 9.8. A filter that
-paints every well the same colour scores about 45: it keeps nothing.
-
-**What is realistic:** the reference wells of one recipe, made one by one and photographed together, already differ from
-each other by about 1 to 2.5 ΔE00 (pipetting and position). Getting Match close to that is excellent. Nobody can promise 0.5.
-
-## The leaderboard and the final
-
-Sign up your team on the challenge website (link from the organisers): team name, members, and the **link to your
-filter's GitHub repository** (only the organisers see it; add a short README: how your filter works and how to run it).
-Upload your filter there: a `.py` file or a `.zip`.
-
-The leaderboard scores your upload on **photos you do not have**: other frames of the same captures, taken seconds or
-minutes apart, each with **new light** and **planted anomalies**. So tuning to the exact photos in `data/` does not help;
-a filter that understands light does. Your best upload counts. A few uploads per hour.
-
-**The leaderboard is a guide, not the final result.** The organisers take the best filters and **test them by hand**:
-live on the Opentrons OT-2 with the DroidCam camera, in real production runs with new colours and new light. The final
-ranking comes from that test.
-
-## Rules
-- Your filter must work on a photo it has never seen: no lists of photos, file names or hashes.
-- Do not paint wells with a colour you looked up: the final test uses new recipes and new light.
-- One team, one account. Be kind to the server.
